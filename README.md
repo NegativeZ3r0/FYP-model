@@ -87,3 +87,26 @@ python -m src.evaluate \
   --prepared-dir prepared_data \
   --split testing
 ```
+
+---
+
+
+## Citation & Attribution
+
+> **Note:** This repository provides an independent CPU-optimized PyTorch implementation and pre-trained checkpoint created for an academic project. I am not the author of the original FastVulnGNN paper or its findings.
+
+If you use this architecture or model, please cite the original FastVulnGNN paper:
+
+```bibtex
+@article{elalfy2026fastvulngnn,
+  author  = {Elalfy, Ahmed M. and Ebrahim, Gamal A. and Mansour, Marvy Badr Monir},
+  title   = {Efficient Software Vulnerability Detection Using Edge-Conditioned Graph Neural Networks on Heterogeneous Code Property Graphs},
+  journal = {Information},
+  volume  = {17},
+  number  = {8},
+  pages   = {793},
+  year    = {2026},
+  doi     = {10.3390/info17080793},
+  url     = {https://doi.org}
+}
+```
