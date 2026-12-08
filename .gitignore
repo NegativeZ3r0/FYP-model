@@ -1,0 +1,7 @@
+.venv
+dataset/*
+prepared_data/*
+runs/*
+__pycache__/
+*.py[cod]
+*$py.class

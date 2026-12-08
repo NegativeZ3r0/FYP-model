@@ -1,0 +1,1 @@
+"""FastVulnGNN package."""

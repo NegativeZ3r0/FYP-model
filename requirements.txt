@@ -1,0 +1,10 @@
+# Install PyTorch CPU-only wheel first on Arch Linux:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+# Then install these packages:
+torch-geometric>=2.6.0
+numpy>=1.26.0
+scikit-learn>=1.4.0
+tqdm>=4.66.0
+matplotlib>=3.8.0
+# Optional (faster C-backed streaming JSON parsing for multi-GB megavul_simple.json):
+ijson>=3.3.0
