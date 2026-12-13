@@ -1,7 +1,10 @@
 .venv
 dataset/*
 prepared_data/*
+prepared_data_debiased/*
 runs/*
+runs_debiased/*
+runs_semantic_debiased/*
 __pycache__/
 *.py[cod]
 *$py.class

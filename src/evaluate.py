@@ -1,9 +1,4 @@
-"""Evaluation utilities and standalone CLI evaluator for FastVulnGNN.
-
-Computes Accuracy, Precision, Recall, F1, AUC-ROC, PR-AUC, Precision@Recall,
-Confusion Matrix, inference throughput (graphs/sec), and per-CWE breakdown
-matching Sections 4.3, 5.1, 5.3, 5.4, and 5.10 of FastVulnGNN.pdf.
-"""
+"""Evaluation utilities with built-in size-bias diagnostics for FastVulnGNN."""
 
 from __future__ import annotations
 
@@ -29,12 +24,38 @@ from sklearn.metrics import (
 from torch_geometric.loader import DataLoader
 
 from .config import PipelineConfig
-from .graph_features import load_split_as_pyg_list
+from .graph_features import DEFAULT_HASH_DIM, load_split_as_pyg_list
 from .model import FastVulnGNN
 
 
+def _rankdata(a: np.ndarray) -> np.ndarray:
+    order = np.argsort(a)
+    ranks = np.empty_like(order, dtype=np.float64)
+    n = len(a)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and a[order[j + 1]] == a[order[i]]:
+            j += 1
+        ranks[order[i : j + 1]] = 0.5 * (i + j) + 1.0
+        i = j + 1
+    return ranks
+
+
+def spearman_corr(x: np.ndarray, y: np.ndarray) -> float:
+    if len(x) < 2:
+        return 0.0
+    rx = _rankdata(x)
+    ry = _rankdata(y)
+    rx -= rx.mean()
+    ry -= ry.mean()
+    denom = float(np.sqrt((rx * rx).sum() * (ry * ry).sum()))
+    if denom <= 1e-12:
+        return 0.0
+    return float((rx * ry).sum() / denom)
+
+
 def precision_at_recall(y_true: np.ndarray, y_prob: np.ndarray, target_recall: float) -> float:
-    """Compute highest precision achieved at recall >= target_recall."""
     if len(np.unique(y_true)) < 2:
         return 0.0
     precisions, recalls, _ = precision_recall_curve(y_true, y_prob)
@@ -49,7 +70,6 @@ def compute_metrics(
     y_prob: np.ndarray,
     threshold: float = 0.5,
 ) -> Dict[str, Any]:
-    """Compute all binary classification metrics reported in FastVulnGNN."""
     y_pred = (y_prob >= threshold).astype(int)
     has_both = len(np.unique(y_true)) == 2
 
@@ -70,6 +90,44 @@ def compute_metrics(
     }
 
 
+def compute_size_bias_diagnostics(
+    data_list: List[Any],
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+) -> Dict[str, Any]:
+    sizes = np.asarray([int(d.num_nodes) for d in data_list], dtype=np.float64)
+    has_both = len(np.unique(y_true)) == 2
+    size_auc = float(roc_auc_score(y_true, sizes)) if has_both else 0.5
+    model_auc = float(roc_auc_score(y_true, y_prob)) if has_both else 0.5
+    corr = spearman_corr(y_prob, sizes)
+
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for label, lo, hi in (("small_<100", 0, 100), ("medium_100_399", 100, 400), ("large_>=400", 400, 10**9)):
+        mask = (sizes >= lo) & (sizes < hi)
+        n = int(mask.sum())
+        if n == 0:
+            continue
+        yt = y_true[mask]
+        yp = y_prob[mask]
+        b_auc = float(roc_auc_score(yt, yp)) if len(np.unique(yt)) == 2 else None
+        buckets[label] = {
+            "count": n,
+            "vul": int((yt == 1).sum()),
+            "safe": int((yt == 0).sum()),
+            "auc_roc": round(b_auc, 4) if b_auc is not None else None,
+            "mean_prob": round(float(yp.mean()), 4),
+        }
+
+    return {
+        "size_only_auc": round(size_auc, 4),
+        "model_auc": round(model_auc, 4),
+        "auc_lift_over_size": round(model_auc - size_auc, 4),
+        "spearman_prob_vs_nodes": round(corr, 4),
+        "prob_std": round(float(np.std(y_prob)), 4),
+        "by_size_bucket": buckets,
+    }
+
+
 @torch.no_grad()
 def evaluate_loader(
     model: torch.nn.Module,
@@ -78,7 +136,6 @@ def evaluate_loader(
     device: torch.device = torch.device("cpu"),
     threshold: float = 0.5,
 ) -> Tuple[Dict[str, Any], float, np.ndarray, np.ndarray]:
-    """Run inference over a PyG DataLoader and return (metrics, avg_loss, y_true, y_prob)."""
     model.eval()
     all_true: List[int] = []
     all_prob: List[float] = []
@@ -115,7 +172,6 @@ def per_cwe_breakdown(
     threshold: float = 0.5,
     min_support: int = 5,
 ) -> Dict[str, Dict[str, Any]]:
-    """Compute precision/recall/F1 grouped by CWE ID (Section 5.4, Table 5)."""
     cwe_indices: Dict[str, List[int]] = defaultdict(list)
     for idx, data in enumerate(data_list):
         cwes = getattr(data, "cwe_ids", None) or []
@@ -177,14 +233,18 @@ def main() -> None:
     data_list = load_split_as_pyg_list(
         prepared_dir=args.prepared_dir,
         split=args.split,
-        edge_filter=args.edge_filter,
+        edge_filter=ckpt.get("edge_filter", args.edge_filter),
         add_reverse_edges=ckpt.get("add_reverse_edges", True),
+        relative_line_num=ckpt.get("relative_line_num", True),
+        use_semantic_features=ckpt.get("use_semantic_features", False),
+        semantic_hash_dim=ckpt.get("semantic_hash_dim", DEFAULT_HASH_DIM),
     )
     loader = DataLoader(data_list, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     metrics, _, y_true, y_prob = evaluate_loader(
         model, loader, criterion=None, device=device, threshold=args.threshold
     )
+    size_diag = compute_size_bias_diagnostics(data_list, y_true, y_prob)
     cwe_stats = per_cwe_breakdown(data_list, y_true, y_prob, threshold=args.threshold)
 
     print(f"\n=== FastVulnGNN Evaluation ({args.split}) ===")
@@ -201,6 +261,17 @@ def main() -> None:
     print(f"  ConfMatrix: TP={cm['tp']}  FN={cm['fn']}  FP={cm['fp']}  TN={cm['tn']}")
     print(f"  Speed:      {metrics['graphs_per_second']:.1f} graphs/s (CPU)")
 
+    print("\n  === Size-Bias Diagnostics ===")
+    print(f"  Size-only AUC (num_nodes):   {size_diag['size_only_auc']:.4f}")
+    print(f"  AUC lift over size:          {size_diag['auc_lift_over_size']:+.4f}")
+    print(f"  Spearman(prob, num_nodes):   {size_diag['spearman_prob_vs_nodes']:+.4f}")
+    for bname, binfo in size_diag["by_size_bucket"].items():
+        auc_str = f"{binfo['auc_roc']:.4f}" if binfo["auc_roc"] is not None else "n/a"
+        print(
+            f"    {bname:15s}: n={binfo['count']:4d} (vul={binfo['vul']}, safe={binfo['safe']}) "
+            f"| AUC={auc_str} | mean_prob={binfo['mean_prob']:.4f}"
+        )
+
     if cwe_stats:
         print("\n  Top CWE Breakdown (support >= 5):")
         for cwe, st in list(cwe_stats.items())[:10]:
@@ -212,7 +283,11 @@ def main() -> None:
     if args.save_json:
         args.save_json.parent.mkdir(parents=True, exist_ok=True)
         with args.save_json.open("w", encoding="utf-8") as fh:
-            json.dump({"metrics": metrics, "per_cwe": cwe_stats}, fh, indent=2)
+            json.dump(
+                {"metrics": metrics, "size_bias": size_diag, "per_cwe": cwe_stats},
+                fh,
+                indent=2,
+            )
         print(f"\n  Saved report to {args.save_json}")
 
 

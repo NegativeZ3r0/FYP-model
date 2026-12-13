@@ -1,28 +1,22 @@
-"""Step 1 (Run ONCE): Streaming, low-RAM selective extraction & stratification of MegaVul.
+"""Step 1 (Run ONCE): Streaming, low-RAM selective extraction & size-matched stratification of MegaVul.
 
-Never decompresses the entire megavul_graph.zip archive. Instead:
-1. Indexes member paths from the zip central directory only.
-2. Streams megavul_simple.json with O(1) RAM (discards heavy source/diff fields).
-3. Stratifies organizations into 3 size bands x 4 coarse domains and samples
-   `num_orgs` organizations (default 200, per FastVulnGNN Section 4.1).
-4. Partitions organizations disjointly into training/ (70%), evaluation/ (15%),
-   and testing/ (15%) to prevent cross-project and vul/patch data leakage.
-5. Reads only candidate JSONs on-the-fly from the zip, filters by node count
-   (3..2000), deduplicates by normalized AST structure hash, balances classes
-   1:1 per split (retaining all valid vulnerable functions), and writes ONLY
-   the selected graphs to:
-       prepared_data/training/<org>/<sample_id>.json
-       prepared_data/evaluation/<org>/<sample_id>.json
-       prepared_data/testing/<org>/<sample_id>.json
-       prepared_data/manifest.json
+Never decompresses the entire megavul_graph.zip archive. Supports three negative
+sampling strategies:
+  - `size_matched` (default): matches each vulnerable graph 1-to-1 with a
+    non-vulnerable graph of nearly identical node count (eliminates the
+    MegaVul graph-size shortcut where num_nodes alone gets ~0.80 AUC).
+  - `paired`: prioritizes each vulnerable function's patched counterpart
+    (same commit/function, nearly identical node count) and fills any remainder
+    with size-matched non-vulnerable graphs.
+  - `random`: original FastVulnGNN paper random down-sampling (for ablation).
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import json
-import os
 import random
 import re
 import shutil
@@ -32,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import numpy as np
 from tqdm import tqdm
 
 from .config import PipelineConfig, classify_org_domain
@@ -50,10 +45,10 @@ class CandidateGraph:
     func_name: str
     commit_hash: str
     is_patched_pair: bool = False
+    pair_key: str = ""
 
 
 def sanitize_dirname(name: str) -> str:
-    """Make an organization name safe as a single directory name."""
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip())
     return cleaned.strip("._") or "unknown_org"
 
@@ -63,8 +58,6 @@ def infer_org_name(
     repo_name: Optional[str],
     git_url: Optional[str],
 ) -> str:
-    """Extract the upstream organization / top-level project directory name."""
-    # 1. Prefer top-level directory in the graph relative path if it has subdirectories
     norm = rel_path.replace("\\", "/").lstrip("/")
     parts = [p for p in norm.split("/") if p]
     if parts and parts[0].lower() in {"graph", "graphs", "megavul_graph", "cpg"}:
@@ -72,13 +65,11 @@ def infer_org_name(
     if len(parts) >= 2:
         return sanitize_dirname(parts[0])
 
-    # 2. Fall back to git_url org (e.g., https://github.com/<org>/<repo>)
     if git_url:
         m = re.search(r"https?://[^/]+/([^/]+)/", git_url)
         if m:
             return sanitize_dirname(m.group(1))
 
-    # 3. Fall back to repo_name
     if repo_name:
         first = repo_name.replace("\\", "/").split("/")[0]
         return sanitize_dirname(first)
@@ -87,12 +78,6 @@ def infer_org_name(
 
 
 def build_zip_index(zf: zipfile.ZipFile) -> Tuple[Dict[str, str], str]:
-    """Index zip members without extracting anything.
-
-    Returns:
-        exact_map: normalized relative path -> exact zip member name
-        common_prefix: detected top-level folder prefix (e.g. 'graph/' or '')
-    """
     names = [n for n in zf.namelist() if not n.endswith("/") and n.endswith(".json")]
     exact_map: Dict[str, str] = {}
     prefix_counts: Dict[str, int] = defaultdict(int)
@@ -111,7 +96,6 @@ def build_zip_index(zf: zipfile.ZipFile) -> Tuple[Dict[str, str], str]:
             "graph", "graphs", "megavul_graph", "cpg", "dataset",
         }:
             common_prefix = top_prefix
-            # Also register stripped keys for O(1) lookup against func_graph_path
             for member in names:
                 norm = member.replace("\\", "/").lstrip("/")
                 if norm.startswith(common_prefix):
@@ -126,7 +110,6 @@ def resolve_zip_member(
     exact_map: Dict[str, str],
     common_prefix: str,
 ) -> Optional[str]:
-    """Resolve a MegaVul func_graph_path(_before) string to a zip member name."""
     if not rel_path or not isinstance(rel_path, str):
         return None
     norm = rel_path.replace("\\", "/").lstrip("/")
@@ -136,7 +119,6 @@ def resolve_zip_member(
         prefixed = common_prefix + norm
         if prefixed in exact_map:
             return exact_map[prefixed]
-    # Try stripping leading 'graph/' if JSON includes it but zip does not
     for lead in ("graph/", "graphs/", "megavul_graph/"):
         if norm.startswith(lead):
             trimmed = norm[len(lead):]
@@ -146,11 +128,6 @@ def resolve_zip_member(
 
 
 def compute_normalized_ast_hash(graph_obj: Dict[str, Any]) -> str:
-    """Compute a structural hash of the normalized AST for near-duplicate removal.
-
-    Uses node labels and AST parent->child label pairs so renaming variables or
-    whitespace differences produce the same structural fingerprint (Section 4.1).
-    """
     nodes = graph_obj.get("nodes") or []
     edges = graph_obj.get("edges") or []
 
@@ -178,12 +155,37 @@ def compute_normalized_ast_hash(graph_obj: Dict[str, Any]) -> str:
     return hashlib.sha1(sig.encode("utf-8")).hexdigest()
 
 
+def _roc_auc_binary(labels: List[int], scores: List[float]) -> float:
+    """Dependency-free exact ROC-AUC (Mann-Whitney U) for reporting size bias."""
+    y = np.asarray(labels, dtype=np.int64)
+    s = np.asarray(scores, dtype=np.float64)
+    pos = s[y == 1]
+    neg = s[y == 0]
+    if len(pos) == 0 or len(neg) == 0:
+        return 0.5
+    # Rank-based exact AUC handling ties
+    order = np.argsort(s)
+    ranks = np.empty_like(order, dtype=np.float64)
+    i = 0
+    n = len(s)
+    while i < n:
+        j = i
+        while j + 1 < n and s[order[j + 1]] == s[order[i]]:
+            j += 1
+        avg_rank = 0.5 * (i + j) + 1.0
+        ranks[order[i : j + 1]] = avg_rank
+        i = j + 1
+    sum_pos_ranks = ranks[y == 1].sum()
+    n_pos = len(pos)
+    n_neg = len(neg)
+    return float((sum_pos_ranks - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
 def stratified_sample_orgs(
     org_to_candidates: Dict[str, List[CandidateGraph]],
     num_orgs: int,
     seed: int,
 ) -> List[str]:
-    """Stratify organizations by 3 size bands x 4 coarse domains and sample proportionally."""
     all_orgs = sorted(org_to_candidates.keys())
     if num_orgs <= 0 or num_orgs >= len(all_orgs):
         return all_orgs
@@ -211,7 +213,6 @@ def stratified_sample_orgs(
         alloc[key] = base
         remainders.append((exact - base, key))
 
-    # Distribute leftover slots by largest remainder
     deficit = num_orgs - sum(alloc.values())
     remainders.sort(key=lambda x: (-x[0], x[1]))
     for _, key in remainders:
@@ -237,23 +238,12 @@ def partition_orgs_disjoint(
     test_ratio: float,
     seed: int,
 ) -> Dict[str, str]:
-    """Assign each organization to exactly one split (training/evaluation/testing).
-
-    Uses greedy target-proportion bin packing sorted by vulnerable count (with
-    deterministic tie-breaking) so large projects like Linux do not collapse
-    validation or test ratios, while guaranteeing zero org-level leakage.
-    """
     rng = random.Random(seed)
-    # Shuffle first for deterministic tie-breaking, then sort descending by vul count
     orgs = list(selected_orgs)
     rng.shuffle(orgs)
     orgs.sort(key=lambda o: org_vul_counts.get(o, 0), reverse=True)
 
-    ratios = {
-        "training": train_ratio,
-        "evaluation": val_ratio,
-        "testing": test_ratio,
-    }
+    ratios = {"training": train_ratio, "evaluation": val_ratio, "testing": test_ratio}
     total_vul = max(1, sum(org_vul_counts.get(o, 0) for o in orgs))
     targets = {split: ratios[split] * total_vul for split in ratios}
     current = {split: 0 for split in ratios}
@@ -262,8 +252,6 @@ def partition_orgs_disjoint(
     assignment: Dict[str, str] = {}
     for org in orgs:
         v = org_vul_counts.get(org, 0)
-        # Pick the split with the largest relative remaining capacity
-        # (preferring empty splits first when org count >= 3)
         best_split = max(
             ratios.keys(),
             key=lambda s: (
@@ -278,6 +266,108 @@ def partition_orgs_disjoint(
     return assignment
 
 
+def select_size_matched_negatives(
+    vul_entries: List[Tuple[CandidateGraph, int, int]],
+    nonvul_pool: List[Tuple[CandidateGraph, int, int]],
+    strategy: str,
+    max_size_ratio_diff: float,
+    rng: random.Random,
+) -> Tuple[List[Tuple[CandidateGraph, int, int]], List[Tuple[CandidateGraph, int, int]]]:
+    """Match vulnerable graphs 1-to-1 with same-size non-vulnerable graphs.
+
+    Returns (kept_vuls, matched_nonvuls). Any vulnerable graph that cannot find
+    a non-vulnerable match within `max_size_ratio_diff` (when strictly matching)
+    is dropped only if `max_size_ratio_diff > 0` so Size-only AUC stays ~0.50.
+    """
+    if not vul_entries or not nonvul_pool:
+        return [], []
+
+    kept_vuls: List[Tuple[CandidateGraph, int, int]] = []
+    matched_nonvuls: List[Tuple[CandidateGraph, int, int]] = []
+    used_nonvul_idx: Set[int] = set()
+
+    # Optional Pass 1: exact patched-pair matching (same commit + function)
+    remaining_vuls: List[Tuple[CandidateGraph, int, int]] = []
+    if strategy == "paired":
+        pair_map: Dict[str, int] = {}
+        for idx, (cand, _, _) in enumerate(nonvul_pool):
+            if cand.is_patched_pair and cand.pair_key and cand.pair_key not in pair_map:
+                pair_map[cand.pair_key] = idx
+        for v_item in vul_entries:
+            vcand, vn, _ = v_item
+            match_i = pair_map.get(vcand.pair_key)
+            if match_i is not None and match_i not in used_nonvul_idx:
+                used_nonvul_idx.add(match_i)
+                kept_vuls.append(v_item)
+                matched_nonvuls.append(nonvul_pool[match_i])
+            else:
+                remaining_vuls.append(v_item)
+    else:
+        remaining_vuls = list(vul_entries)
+
+    # Pass 2: nearest-neighbor size matching on remaining vulnerable graphs
+    # Build sorted list of available (n_nodes, tie_break, orig_idx)
+    avail = [
+        (nonvul_pool[i][1], rng.random(), i)
+        for i in range(len(nonvul_pool))
+        if i not in used_nonvul_idx
+    ]
+    avail.sort(key=lambda t: (t[0], t[1]))
+    avail_sizes = [t[0] for t in avail]
+    alive = [True] * len(avail)
+
+    # Process remaining vuls in random order to avoid systematic bias
+    rng.shuffle(remaining_vuls)
+    for v_item in remaining_vuls:
+        _, vn, _ = v_item
+        if not avail:
+            break
+        pos = bisect.bisect_left(avail_sizes, vn)
+
+        # Search outward from `pos` for the closest unused non-vul graph
+        left = pos - 1
+        right = pos
+        best_slot: Optional[int] = None
+        best_diff = float("inf")
+
+        # Limit scan window slightly for speed while guaranteeing closest alive match
+        while left >= 0 or right < len(avail):
+            cand_left = None
+            while left >= 0 and not alive[left]:
+                left -= 1
+            if left >= 0:
+                cand_left = abs(avail_sizes[left] - vn)
+
+            cand_right = None
+            while right < len(avail) and not alive[right]:
+                right += 1
+            if right < len(avail):
+                cand_right = abs(avail_sizes[right] - vn)
+
+            if cand_left is None and cand_right is None:
+                break
+            if cand_right is None or (cand_left is not None and cand_left <= cand_right):
+                best_slot = left
+                best_diff = cand_left  # type: ignore[assignment]
+            else:
+                best_slot = right
+                best_diff = cand_right
+            break
+
+        if best_slot is None:
+            break
+
+        tol = max(10.0, max_size_ratio_diff * vn) if max_size_ratio_diff > 0 else float("inf")
+        if best_diff <= tol:
+            alive[best_slot] = False
+            orig_idx = avail[best_slot][2]
+            used_nonvul_idx.add(orig_idx)
+            kept_vuls.append(v_item)
+            matched_nonvuls.append(nonvul_pool[orig_idx])
+
+    return kept_vuls, matched_nonvuls
+
+
 def prepare_dataset(
     dataset_dir: Path,
     prepared_dir: Path,
@@ -290,12 +380,17 @@ def prepare_dataset(
     val_ratio: float = 0.15,
     test_ratio: float = 0.15,
     balance_classes: bool = True,
+    sampling_strategy: str = "size_matched",
+    max_size_ratio_diff: float = 0.25,
     deduplicate_ast: bool = True,
     keep_natural_imbalance_test: bool = False,
     seed: int = 42,
     force: bool = False,
 ) -> Dict[str, Any]:
     """Run one-time selective zip extraction and organization-level stratification."""
+    if sampling_strategy not in {"size_matched", "paired", "random"}:
+        raise ValueError(f"Invalid sampling_strategy={sampling_strategy!r}")
+
     manifest_path = prepared_dir / "manifest.json"
     if manifest_path.is_file() and not force:
         print(f"[prepare_dataset] Found existing {manifest_path}. Skipping preparation (use --force to rebuild).")
@@ -333,8 +428,8 @@ def prepare_dataset(
             cwe_ids = list(rec.get("cwe_ids") or [])
             func_name = str(rec.get("func_name") or "")
             commit_hash = str(rec.get("commit_hash") or "")
+            pair_key = f"{repo_name}|{commit_hash}|{rec.get('file_path') or ''}|{func_name}"
 
-            # Vulnerable function (before patch)
             if is_vul and rec.get("func_graph_path_before"):
                 rel_before = str(rec["func_graph_path_before"])
                 member = resolve_zip_member(rel_before, exact_map, common_prefix)
@@ -352,10 +447,10 @@ def prepare_dataset(
                             cwe_ids=cwe_ids,
                             func_name=func_name,
                             commit_hash=commit_hash,
+                            pair_key=pair_key,
                         )
                     )
 
-            # Non-vulnerable function (patched version if is_vul=True, or unchanged non-vul function)
             if rec.get("func_graph_path"):
                 rel_after = str(rec["func_graph_path"])
                 member = resolve_zip_member(rel_after, exact_map, common_prefix)
@@ -374,18 +469,15 @@ def prepare_dataset(
                             func_name=func_name,
                             commit_hash=commit_hash,
                             is_patched_pair=is_vul,
+                            pair_key=pair_key if is_vul else "",
                         )
                     )
 
         print(f"      Scanned {total_records:,} JSON entries -> {len(org_to_candidates):,} organizations with matched graphs.")
-
         if not org_to_candidates:
-            raise RuntimeError(
-                "No graph paths from megavul_simple.json matched entries in megavul_graph.zip. "
-                "Check that func_graph_path values correspond to files inside megavul_graph.zip."
-            )
+            raise RuntimeError("No graph paths from megavul_simple.json matched entries in megavul_graph.zip.")
 
-        print(f"[3/5] Stratifying & sampling organizations (target num_orgs={num_orgs}, seed={seed})...")
+        print(f"[3/5] Stratifying & sampling organizations (target num_orgs={num_orgs}, strategy={sampling_strategy}, seed={seed})...")
         selected_orgs = stratified_sample_orgs(org_to_candidates, num_orgs=num_orgs, seed=seed)
         org_vul_counts = {
             org: sum(1 for c in org_to_candidates[org] if c.label == 1)
@@ -400,7 +492,7 @@ def prepare_dataset(
             seed=seed,
         )
 
-        print("[4/5] Validating, AST-deduplicating, balancing, and selectively extracting graphs...")
+        print("[4/5] Validating, AST-deduplicating, size-matching, and selectively extracting graphs...")
         rng = random.Random(seed)
         global_ast_hashes: Set[str] = set()
         manifest_splits: Dict[str, List[Dict[str, Any]]] = {
@@ -413,6 +505,7 @@ def prepare_dataset(
         stats = {
             "total_orgs_available": len(org_to_candidates),
             "selected_orgs_count": len(selected_orgs),
+            "sampling_strategy": sampling_strategy,
             "filtered_node_count": 0,
             "filtered_ast_duplicates": 0,
             "filtered_corrupt_json": 0,
@@ -420,8 +513,8 @@ def prepare_dataset(
             "raw_valid_nonvul": 0,
         }
 
-        def validate_and_parse(cand: CandidateGraph) -> Optional[Tuple[bytes, int, int, str]]:
-            """Read single member from zip without extracting archive, validate & hash."""
+        def validate_and_measure(cand: CandidateGraph) -> Optional[Tuple[int, int, str]]:
+            """Read member from zip, validate node count & AST dedup, return (n_nodes, n_edges, ast_hash) without retaining raw bytes."""
             try:
                 raw_bytes = zf.read(cand.zip_member)
                 graph_obj = json.loads(raw_bytes)
@@ -441,9 +534,9 @@ def prepare_dataset(
                 stats["filtered_ast_duplicates"] += 1
                 return None
 
-            return raw_bytes, n_nodes, len(edges), ast_hash
+            return n_nodes, len(edges), ast_hash
 
-        def save_graph(split: str, cand: CandidateGraph, raw_bytes: bytes, n_nodes: int, n_edges: int) -> Dict[str, Any]:
+        def extract_and_save(split: str, cand: CandidateGraph, n_nodes: int, n_edges: int) -> Dict[str, Any]:
             org_dir = prepared_dir / split / cand.org_name
             org_dir.mkdir(parents=True, exist_ok=True)
             base = Path(cand.zip_member).stem
@@ -451,7 +544,7 @@ def prepare_dataset(
             short_hash = hashlib.md5(cand.zip_member.encode("utf-8")).hexdigest()[:8]
             out_name = f"{tag}_{base}_{short_hash}.json"
             out_path = org_dir / out_name
-            out_path.write_bytes(raw_bytes)
+            out_path.write_bytes(zf.read(cand.zip_member))
             return {
                 "path": str(out_path.relative_to(prepared_dir)).replace("\\", "/"),
                 "org": cand.org_name,
@@ -463,9 +556,9 @@ def prepare_dataset(
                 "cwe_ids": cand.cwe_ids,
                 "func_name": cand.func_name,
                 "commit_hash": cand.commit_hash,
+                "is_patched_pair": cand.is_patched_pair,
             }
 
-        # Group selected candidates by split
         split_vuls: Dict[str, List[CandidateGraph]] = defaultdict(list)
         split_nonvuls: Dict[str, List[CandidateGraph]] = defaultdict(list)
         for org in selected_orgs:
@@ -477,52 +570,86 @@ def prepare_dataset(
                     split_nonvuls[split].append(cand)
 
         for split in ("training", "evaluation", "testing"):
-            # Step A: Keep ALL valid vulnerable functions in this split
-            valid_vul_count = 0
-            for cand in tqdm(split_vuls[split], desc=f"Extracting {split} (vul)", unit="graph"):
-                res = validate_and_parse(cand)
+            # Step A: Measure all valid vulnerable graphs in this split
+            valid_vuls: List[Tuple[CandidateGraph, int, int]] = []
+            for cand in tqdm(split_vuls[split], desc=f"Scanning {split} (vul)", unit="graph"):
+                res = validate_and_measure(cand)
                 if res is None:
                     continue
-                raw_bytes, n_nodes, n_edges, ast_hash = res
+                n_nodes, n_edges, ast_hash = res
                 if deduplicate_ast:
                     global_ast_hashes.add(ast_hash)
-                rec_entry = save_graph(split, cand, raw_bytes, n_nodes, n_edges)
-                manifest_splits[split].append(rec_entry)
-                if split == "testing" and keep_natural_imbalance_test:
-                    imbalanced_test_records.append(rec_entry)
-                valid_vul_count += 1
+                valid_vuls.append((cand, n_nodes, n_edges))
                 stats["raw_valid_vul"] += 1
 
-            # Step B: Sample non-vulnerable functions without replacement
-            nonvul_pool = list(split_nonvuls[split])
-            rng.shuffle(nonvul_pool)
+            # Step B: Measure non-vulnerable pool
+            nonvul_pool_cands = list(split_nonvuls[split])
+            rng.shuffle(nonvul_pool_cands)
 
-            need_imbalanced = (split == "testing" and keep_natural_imbalance_test)
-            target_nonvul = valid_vul_count if balance_classes else len(nonvul_pool)
-            valid_nonvul_count = 0
+            if not balance_classes or sampling_strategy == "random":
+                # Stream-stop early when random 1:1 balancing
+                need_imbalanced = (split == "testing" and keep_natural_imbalance_test)
+                target_nonvul = len(valid_vuls) if balance_classes else len(nonvul_pool_cands)
 
-            pbar = tqdm(nonvul_pool, desc=f"Extracting {split} (non-vul)", unit="graph")
-            for cand in pbar:
-                if balance_classes and not need_imbalanced and valid_nonvul_count >= target_nonvul:
-                    break
-                res = validate_and_parse(cand)
-                if res is None:
-                    continue
-                raw_bytes, n_nodes, n_edges, ast_hash = res
-                if deduplicate_ast:
-                    global_ast_hashes.add(ast_hash)
-                stats["raw_valid_nonvul"] += 1
-
-                if valid_nonvul_count < target_nonvul:
-                    rec_entry = save_graph(split, cand, raw_bytes, n_nodes, n_edges)
+                for cand, n_nodes, n_edges in valid_vuls:
+                    rec_entry = extract_and_save(split, cand, n_nodes, n_edges)
                     manifest_splits[split].append(rec_entry)
                     if need_imbalanced:
                         imbalanced_test_records.append(rec_entry)
-                    valid_nonvul_count += 1
-                elif need_imbalanced:
-                    # Store extra non-vul test graphs in testing_imbalanced/ for Section 5.10 eval
-                    rec_entry = save_graph("testing_imbalanced", cand, raw_bytes, n_nodes, n_edges)
-                    imbalanced_test_records.append(rec_entry)
+
+                saved_nonvul = 0
+                for cand in tqdm(nonvul_pool_cands, desc=f"Extracting {split} (non-vul)", unit="graph"):
+                    if balance_classes and not need_imbalanced and saved_nonvul >= target_nonvul:
+                        break
+                    res = validate_and_measure(cand)
+                    if res is None:
+                        continue
+                    n_nodes, n_edges, ast_hash = res
+                    if deduplicate_ast:
+                        global_ast_hashes.add(ast_hash)
+                    stats["raw_valid_nonvul"] += 1
+                    if saved_nonvul < target_nonvul:
+                        rec_entry = extract_and_save(split, cand, n_nodes, n_edges)
+                        manifest_splits[split].append(rec_entry)
+                        if need_imbalanced:
+                            imbalanced_test_records.append(rec_entry)
+                        saved_nonvul += 1
+                    elif need_imbalanced:
+                        rec_entry = extract_and_save("testing_imbalanced", cand, n_nodes, n_edges)
+                        imbalanced_test_records.append(rec_entry)
+            else:
+                # Size-matched or paired: scan non-vul sizes (metadata-only, tiny RAM), then extract matches
+                valid_nonvuls: List[Tuple[CandidateGraph, int, int]] = []
+                for cand in tqdm(nonvul_pool_cands, desc=f"Indexing sizes {split} (non-vul)", unit="graph"):
+                    res = validate_and_measure(cand)
+                    if res is None:
+                        continue
+                    n_nodes, n_edges, ast_hash = res
+                    if deduplicate_ast:
+                        global_ast_hashes.add(ast_hash)
+                    valid_nonvuls.append((cand, n_nodes, n_edges))
+                    stats["raw_valid_nonvul"] += 1
+
+                kept_vuls, matched_nonvuls = select_size_matched_negatives(
+                    vul_entries=valid_vuls,
+                    nonvul_pool=valid_nonvuls,
+                    strategy=sampling_strategy,
+                    max_size_ratio_diff=max_size_ratio_diff,
+                    rng=rng,
+                )
+                matched_members = {c.zip_member for c, _, _ in matched_nonvuls}
+
+                for cand, n_nodes, n_edges in tqdm(kept_vuls + matched_nonvuls, desc=f"Extracting {split} (matched)", unit="graph"):
+                    rec_entry = extract_and_save(split, cand, n_nodes, n_edges)
+                    manifest_splits[split].append(rec_entry)
+                    if split == "testing" and keep_natural_imbalance_test:
+                        imbalanced_test_records.append(rec_entry)
+
+                if split == "testing" and keep_natural_imbalance_test:
+                    for cand, n_nodes, n_edges in valid_nonvuls:
+                        if cand.zip_member not in matched_members:
+                            rec_entry = extract_and_save("testing_imbalanced", cand, n_nodes, n_edges)
+                            imbalanced_test_records.append(rec_entry)
 
             rng.shuffle(manifest_splits[split])
 
@@ -533,11 +660,20 @@ def prepare_dataset(
         n_vul = sum(1 for x in items if x["label"] == 1)
         n_nonvul = sum(1 for x in items if x["label"] == 0)
         orgs_in_split = sorted({x["org"] for x in items})
+        size_auc = _roc_auc_binary(
+            [x["label"] for x in items],
+            [float(x["num_nodes"]) for x in items],
+        )
+        vul_mean_n = float(np.mean([x["num_nodes"] for x in items if x["label"] == 1])) if n_vul else 0.0
+        safe_mean_n = float(np.mean([x["num_nodes"] for x in items if x["label"] == 0])) if n_nonvul else 0.0
         split_summary[split] = {
             "total": len(items),
             "vulnerable": n_vul,
             "non_vulnerable": n_nonvul,
             "num_orgs": len(orgs_in_split),
+            "vul_mean_nodes": round(vul_mean_n, 1),
+            "safe_mean_nodes": round(safe_mean_n, 1),
+            "size_only_auc": round(size_auc, 4),
             "orgs": orgs_in_split,
         }
 
@@ -550,6 +686,8 @@ def prepare_dataset(
             "val_ratio": val_ratio,
             "test_ratio": test_ratio,
             "balance_classes": balance_classes,
+            "sampling_strategy": sampling_strategy,
+            "max_size_ratio_diff": max_size_ratio_diff,
             "deduplicate_ast": deduplicate_ast,
             "seed": seed,
         },
@@ -568,7 +706,9 @@ def prepare_dataset(
         s = split_summary[split]
         print(
             f"  {split:10s}: {s['total']:4d} graphs "
-            f"(vul={s['vulnerable']}, non-vul={s['non_vulnerable']}, orgs={s['num_orgs']})"
+            f"(vul={s['vulnerable']}, non-vul={s['non_vulnerable']}, orgs={s['num_orgs']}) | "
+            f"mean_nodes vul={s['vul_mean_nodes']:.1f} vs safe={s['safe_mean_nodes']:.1f} | "
+            f"Size-only AUC={s['size_only_auc']:.4f}"
         )
     print(f"  Saved to: {prepared_dir.resolve()}")
     return manifest
@@ -577,7 +717,7 @@ def prepare_dataset(
 def parse_args() -> argparse.Namespace:
     cfg = PipelineConfig()
     parser = argparse.ArgumentParser(
-        description="Selective zip extraction & org-stratified split for FastVulnGNN on MegaVul."
+        description="Selective zip extraction & size-matched org-stratified split for FastVulnGNN."
     )
     parser.add_argument("--dataset-dir", type=Path, default=Path(cfg.dataset_dir))
     parser.add_argument("--prepared-dir", type=Path, default=Path(cfg.prepared_dir))
@@ -586,13 +726,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-orgs", type=int, default=cfg.num_orgs, help="200 per paper; 0 for all orgs")
     parser.add_argument("--min-nodes", type=int, default=cfg.min_nodes)
     parser.add_argument("--max-nodes", type=int, default=cfg.max_nodes)
+    parser.add_argument(
+        "--sampling-strategy",
+        type=str,
+        default="size_matched",
+        choices=["size_matched", "paired", "random"],
+        help="size_matched (debiased default), paired (prefer vul+patch pairs), or random (paper baseline)",
+    )
+    parser.add_argument(
+        "--max-size-ratio-diff",
+        type=float,
+        default=0.25,
+        help="Max relative node-count gap allowed for size matching (0.25 = +-25%%; 0 = unlimited nearest)",
+    )
     parser.add_argument("--no-balance", action="store_true", help="Disable 1:1 down-sampling")
     parser.add_argument("--no-dedup", action="store_true", help="Disable AST hash deduplication")
-    parser.add_argument(
-        "--keep-natural-imbalance-test",
-        action="store_true",
-        help="Also save natural-ratio test set for PR-AUC evaluation (Paper Section 5.10)",
-    )
+    parser.add_argument("--keep-natural-imbalance-test", action="store_true")
     parser.add_argument("--seed", type=int, default=cfg.seed)
     parser.add_argument("--force", action="store_true", help="Overwrite existing prepared_data/")
     return parser.parse_args()
@@ -609,6 +758,8 @@ def main() -> None:
         min_nodes=args.min_nodes,
         max_nodes=args.max_nodes,
         balance_classes=not args.no_balance,
+        sampling_strategy=args.sampling_strategy,
+        max_size_ratio_diff=args.max_size_ratio_diff,
         deduplicate_ast=not args.no_dedup,
         keep_natural_imbalance_test=args.keep_natural_imbalance_test,
         seed=args.seed,
