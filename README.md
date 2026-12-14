@@ -77,6 +77,13 @@ python -m src.train --prepared-dir prepared_data --output-dir runs --edge-filter
 
 # Reproduce single-core CPU benchmark (Paper Section 4.2)
 python -m src.train --prepared-dir prepared_data --output-dir runs --single-core
+
+# Training on size unbiased graphs
+python -m src.train \
+    --prepared-dir prepared_data_debiased\
+    --output-dir runs_semantic_debiased \
+    --num-threads 4 --plot
+
 ```
 
 ## 5. Step 3 — Standalone Evaluation
