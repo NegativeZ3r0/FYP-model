@@ -4,6 +4,7 @@ prepared_data/
 prepared_data_debiased/
 runs/
 runs_debiased/
+runs_legacy_on_debiased/
 runs_semantic_debiased/
 __pycache__/
 *.py[cod]

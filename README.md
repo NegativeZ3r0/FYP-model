@@ -189,6 +189,24 @@ python -m src.evaluate \
   --split testing
 ```
 
+## 6. Benchmark Results (MegaVul, Paper-Faithful Settings)
+
+On the organization-stratified random 1:1 balanced split (`prepared_data/`: 3,112 train / 670 eval / 660 test), the paper-faithful model (`focal_alpha = 0.25`, `focal_gamma = 2.0`, `hidden = 64`, `layers = 3`, 69,315 params) reproduces and slightly exceeds the published FastVulnGNN headline metrics:
+
+| Run | `focal_alpha` | Best Epoch | Accuracy | Precision | Recall | F1 | AUC-ROC | PR-AUC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Paper reported (Elalfy et al., 2026) | 0.25 | — | 71.1% | — | — | 0.70 | 0.77 | — |
+| `runs/all_seed42` (default) | **0.25** | 16 | **71.97%** | **72.04%** | **71.82%** | **0.7193** | **0.7763** | **0.7931** |
+| `runs/all_seed43` | 0.50 | 2 | 66.21% | 87.94% | 37.58% | 0.5265 | 0.7795 | 0.7933 |
+| `runs/all_seed44` | 0.50 | 2 | 65.76% | 87.14% | 36.97% | 0.5191 | 0.7806 | 0.7955 |
+| `runs/all_seed45` | 0.50 | 1 | 66.06% | 87.32% | 37.58% | 0.5254 | 0.7836 | 0.7991 |
+| `runs/all_seed46` | 0.50 | 17 | 65.15% | 87.88% | 35.15% | 0.5022 | 0.7747 | 0.7878 |
+
+- Confusion matrix for `runs/all_seed42`: `TP=237, FN=93, FP=92, TN=238` (388.9 graphs/s CPU inference).
+- Keep `focal_alpha = 0.25` (this branch's default in `src/config.py`) for balanced precision/recall; setting `0.50` shifted predictions conservative (`P ≈ 87%`, `R ≈ 36%`) at threshold `0.5` despite similar AUC.
+
+> **Important methodological note (`debiasing` branch):** An independent size-bias ablation on the [`debiasing`](../../tree/debiasing) branch shows that under random 1:1 MegaVul balancing, `num_nodes` alone achieves **AUC = 0.7861** on `prepared_data/testing`, and these checkpoints correlate nearly monotonically with graph size (**Spearman ρ = +0.970 to +0.995**). On size-matched graphs (`SizeAUC = 0.5008`), the paper architecture collapses to **AUC = 0.491–0.507**. `main` intentionally preserves the original paper-faithful implementation and reproduction results above.
+
 ---
 
 ## Citation & Attribution
