@@ -1,108 +1,132 @@
-# FastVulnGNN Training Pipeline for MegaVul (CPU-Only / Arch Linux)
+# FastVulnGNN Size-Bias / Debiasing Study (`debiasing` branch)
 
-Implementation of the **FastVulnGNN** architecture and **MegaVul** organization-stratified pipeline from:
+Controlled investigation testing whether **FastVulnGNN** genuinely learns vulnerability patterns from Code Property Graphs (CPGs) or acts primarily as a **graph-size filter** on randomly balanced MegaVul splits.
+
+Reference architecture:
 > Elalfy et al., *"Efficient Software Vulnerability Detection Using Edge-Conditioned Graph Neural Networks on Heterogeneous Code Property Graphs"*, Information 2026, 17, 793.
 
-Designed specifically for **16 GB RAM** and **CPU-only training** (e.g., Intel Core i5-12450H on Arch Linux):
-- **Never decompresses `megavul_graph.zip`**: indexes the zip central directory, streams `megavul_simple.json` with O(1) RAM, and extracts only the stratified/deduplicated graphs into `prepared_data/{training,evaluation,testing}/<org>/`.
-- **Zero-dependency scatter**: uses native PyTorch `index_add_` inside `EdgeConditionedConv`, avoiding `torch-scatter` C++ compilation issues on Arch Linux.
-- **Instant subsequent iterations**: once `prepared_data/` is built, all future training runs load pre-extracted graphs and cached `.pt` tensors in under a second.
+---
 
-## 1. Directory Placement
+## Key Finding
 
-Place the [MegaVul dataset](https://github.com/icyrockton/megavul) according to following directory structure directly inside your `FYP-model/` directory so the layout looks like:
+Under the paper's random 1:1 balancing protocol (`prepared_data/`), FastVulnGNN performs **no better than predicting `num_nodes` alone** and correlates almost monotonically with graph size (**Spearman ρ = +0.970 to +0.995**). Once graph sizes are matched 1-to-1 (`prepared_data_debiased/`), the exact paper architecture collapses to chance (**AUC = 0.491–0.507**).
 
-```text
-FYP-model/
-├── dataset/
-│   ├── megavul_graph.zip
-│   ├── megavul_simple.json
-│   └── SPECIFICATION.md
-├── src/
-│   ├── config.py
-│   ├── streaming_json.py
-│   ├── prepare_dataset.py
-│   ├── graph_features.py
-│   ├── model.py
-│   ├── train.py
-│   └── evaluate.py
-├── tests/
-│   └── test_pipeline.py
-├── requirements.txt
-└── README.md
-```
+### Dataset Size Skew (`num_nodes` alone)
 
-## 2. Arch Linux CPU-Only Environment Setup
+| Dataset | Split | Graphs | `vul` mean nodes | `safe` mean nodes | Size-only AUC |
+|---|---|---:|---:|---:|---:|
+| `prepared_data` (random 1:1) | training | 3,112 | 504.5 | 200.1 | **0.7748** |
+| `prepared_data` (random 1:1) | evaluation | 670 | 657.1 | 292.6 | **0.7957** |
+| `prepared_data` (random 1:1) | testing | 660 | 504.2 | 194.6 | **0.7861** |
+| `prepared_data_debiased` (`size_matched`) | training | 3,068 | 487.8 | 484.3 | **0.5009** |
+| `prepared_data_debiased` (`size_matched`) | evaluation | 670 | 657.1 | 656.7 | **0.5001** |
+| `prepared_data_debiased` (`size_matched`) | testing | 636 | 478.6 | 474.7 | **0.5008** |
+
+### Controlled Results & Linear Baselines
+
+| Experiment | Eval Split | Arch / Features | Test Acc | Test F1 | Test AUC | `SizeAUC` | Lift vs Size | Spearman ρ(`p`, `N`) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `num_nodes` alone | `prepared_data` | scalar heuristic | — | — | **0.7861** | 0.7861 | 0.0000 | +1.0000 |
+| `num_edges` alone | `prepared_data` | scalar heuristic | — | — | **0.7857** | 0.7861 | −0.0004 | — |
+| `LogReg(mean node feat)` | `prepared_data` | no GNN, 38-dim | — | — | 0.7756 | 0.7861 | −0.0105 | — |
+| `LogReg(sum node feat)` | `prepared_data` | no GNN, 38-dim | — | — | 0.7765 | 0.7861 | −0.0096 | — |
+| Baseline seed 42 (`alpha=0.25`) | `prepared_data` | Paper (`sum`/`BN`/`Max`, 38-dim) | 71.97% | 0.7193 | 0.7763 | 0.7861 | −0.0098 | **+0.9704** |
+| Baseline seeds 43–46 (`alpha=0.50`) | `prepared_data` | Paper (`sum`/`BN`/`Max`, 38-dim) | 65.15–66.21% | 0.5022–0.5265 | 0.7747–0.7836 | 0.7861 | −0.0114 to −0.0025 | **+0.9722 to +0.9953** |
+| Baseline cross-eval (5 seeds) | `prepared_data_debiased` | Paper weights unchanged | 49.21–50.63% | 0.4007–0.5861 | **0.4987–0.5070** | 0.5008 | −0.0021 to +0.0062 | **+0.9653 to +0.9896** |
+| Legacy trained on debiased (seed 42) | `prepared_data_debiased` | Paper (`sum`/`BN`/`Max`, 38-dim, focal `α=0.25`) | 50.31% | 0.5062 | **0.4909** | 0.5008 | −0.0099 | −0.3777 |
+| Debiased arch, structural (seed 42) | `prepared_data_debiased` | `mean`/`LN`/`2×Att`, 38-dim relline, focal | 50.00%\* | 0.6667\* | **0.5393** | 0.5008 | +0.0385 | +0.1420 |
+| Debiased arch, semantic (seed 42) | `prepared_data_debiased` | `mean`/`LN`/`2×Att`, 118-dim sem, CE | 50.00%\* | 0.6667\* | **0.5485** | 0.5008 | +0.0477 | −0.1142 |
+| `LogReg(mean node feat)` | `prepared_data_debiased` | no GNN, 38-dim relline | — | — | 0.5299 | 0.5008 | +0.0291 | — |
+| `LogReg(mean node feat)` | `prepared_data_debiased` | no GNN, 118-dim sem | — | — | **0.5487** | 0.5008 | +0.0479 | — |
+
+\* Both debiased GNN runs selected an early checkpoint by `val_auc` with near-constant probabilities (`prob_std = 0.0001` and `0.0007`, all slightly above `0.50`), so threshold-`0.5` metrics collapse to all-positive (`TN=0, FP=318, R=1.0`). Use **AUC-ROC** for comparing these runs.
+
+### Takeaways
+1. **Random-balanced MegaVul leaks labels through graph size.** Baseline checkpoints assign monotonically rising probabilities by node count (`small_<100`: ~0.30–0.40 → `medium_100_399`: ~0.38–0.50 → `large_>=400`: ~0.56–0.65) even when `vul` and `safe` sizes are matched — where within-bucket AUC on medium and large graphs is ~0.50.
+2. **Removing size bias collapses the paper architecture to chance.** Training the exact paper architecture (`sum`/`BatchNorm`/`MaxPool`, 38-dim absolute line numbers, focal `α=0.25`) from scratch on `prepared_data_debiased` yielded **AUC = 0.4909**.
+3. **Lightweight debiasing + semantic features recover only ~0.05 AUC, matching a bag-of-node-features baseline.** `FastVulnGNN` with `mean` aggregation, `LayerNorm`, dual-head attention readout, relative line numbers, and 80-dim semantic features reached **AUC = 0.5485**, indistinguishable from `LogReg` on mean-pooled 118-dim node features with no graph edges (**0.5487**).
+
+---
+
+## Methodological Caveats
+
+- **Symmetric vs. asymmetric Focal Loss:** `main` implements paper Eq. (8) with `α_t = α` (vul) and `1 - α` (safe). This branch's `FocalLossWithLabelSmoothing` uses a single scalar `self.alpha` for both classes (appropriate for 1:1 balanced splits, where `α=0.50` vs `0.25` only rescales the loss magnitude).
+- **Default `--prepared-dir`:** `src/train.py` still defaults to `prepared_data` (the biased split). Always pass `--prepared-dir prepared_data_debiased` explicitly when running debiasing experiments.
+- **Validation org count:** Greedy organization partitioning (`partition_orgs_disjoint`) assigned only **9 orgs** to `evaluation` (vs. 154 in `training` and 29 in `testing`), shifting `evaluation` mean size to ~657 nodes vs. ~485 (train) and ~477 (test).
+- **CPU runtime note:** On an Intel Core i5-12450H, `--num-threads 4` (the 4 P-cores) is optimal (~50s/epoch on 3,068 debiased graphs).
+
+---
+
+## Reproducing the Study
+
+### 1. Environment Setup (Arch Linux, CPU-Only)
 
 ```bash
 cd FYP-model
 python -m venv .venv
 source .venv/bin/activate
-
-# Install CPU-only PyTorch first (saves ~2 GB disk and avoids CUDA bloat)
 pip install --upgrade pip
 pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-# Install remaining dependencies
 pip install -r requirements.txt
 ```
 
-## 3. Step 1 — One-Time Dataset Preparation & Stratification
-
-This selectively extracts only the chosen graphs from `dataset/megavul_graph.zip` into `prepared_data/training/<org>/`, `prepared_data/evaluation/<org>/`, and `prepared_data/testing/<org>/` with zero organization-level leakage and AST-hash deduplication:
+### 2. Build the Size-Matched Dataset
 
 ```bash
 python -m src.prepare_dataset \
   --dataset-dir dataset \
-  --prepared-dir prepared_data \
+  --prepared-dir prepared_data_debiased \
   --num-orgs 200 \
+  --sampling-strategy size_matched \
+  --max-size-ratio-diff 0.25 \
   --seed 42
 ```
 
-- Peak RAM stays under ~500 MB even on the full `megavul_simple.json`.
-- Add `--keep-natural-imbalance-test` if you also want to evaluate PR-AUC under the natural ~1:16 class imbalance (Paper Section 5.10).
-- Once `prepared_data/manifest.json` exists, re-running skips preparation unless you pass `--force`.
-
-## 4. Step 2 — Train FastVulnGNN (Repeatable)
+Verify the pipeline tests:
 
 ```bash
-# Default run (4 P-core threads for Intel Core i5-12450H, saves plots & best_model.pt)
-python -m src.train --prepared-dir prepared_data --output-dir runs --num-threads 4 --plot
-
-# Reproduce 5-seed evaluation (Paper Table 11)
-python -m src.train --prepared-dir prepared_data --output-dir runs --seeds 42 43 44 45 46 --num-threads 4
-
-# Edge-type ablation study (Paper Table 6: all | ast | cfg | dataflow | ast_cfg | ast_cfg_df)
-python -m src.train --prepared-dir prepared_data --output-dir runs --edge-filter ast_cfg_df
-
-# Reproduce single-core CPU benchmark (Paper Section 4.2)
-python -m src.train --prepared-dir prepared_data --output-dir runs --single-core
-
-# Training on size unbiased graphs
-python -m src.train \
-    --prepared-dir prepared_data_debiased\
-    --output-dir runs_semantic_debiased \
-    --num-threads 4 --plot
-
+python -m tests.test_pipeline
 ```
 
-## 5. Step 3 — Standalone Evaluation
+### 3. Run the Controlled Study Commands
+
+```bash
+# A. Exact paper architecture trained from scratch on size-matched graphs (AUC = 0.4909)
+python -m src.train \
+  --prepared-dir prepared_data_debiased \
+  --output-dir runs_legacy_on_debiased \
+  --legacy-paper-arch --no-semantic-features --loss focal \
+  --focal-alpha 0.25 --lr 0.002 --patience 15 \
+  --seeds 42 --num-threads 4 --plot
+
+# B. Size-invariant architecture, 38-dim structural features, focal loss (AUC = 0.5393)
+python -m src.train \
+  --prepared-dir prepared_data_debiased \
+  --output-dir runs_debiased \
+  --no-semantic-features --loss focal \
+  --seeds 42 --num-threads 4 --plot
+
+# C. Size-invariant architecture, 118-dim semantic features, CE loss (AUC = 0.5485)
+python -m src.train \
+  --prepared-dir prepared_data_debiased \
+  --output-dir runs_semantic_debiased \
+  --num-threads 4 --plot
+```
+
+### 4. Standalone Evaluation with Size-Bias Diagnostics
 
 ```bash
 python -m src.evaluate \
-  --checkpoint runs/all_seed42/best_model.pt \
-  --prepared-dir prepared_data \
+  --checkpoint runs_legacy_on_debiased/legacy_struct38_focal_all_seed42/best_model.pt \
+  --prepared-dir prepared_data_debiased \
   --split testing
 ```
 
 ---
 
-
 ## Citation & Attribution
 
-> **Note:** This repository provides an independent CPU-optimized PyTorch implementation and pre-trained checkpoint created for an academic project. I am not the author of the original FastVulnGNN paper or its findings.
-
-If you use this architecture or model, please cite the original FastVulnGNN paper:
+> **Note:** This repository provides an independent CPU-optimized PyTorch implementation created for an academic project. I am not the author of the original FastVulnGNN paper or its findings.
 
 ```bibtex
 @article{elalfy2026fastvulngnn,
@@ -113,7 +137,6 @@ If you use this architecture or model, please cite the original FastVulnGNN pape
   number  = {8},
   pages   = {793},
   year    = {2026},
-  doi     = {10.3390/info17080793},
-  url     = {https://doi.org}
+  doi     = {10.3390/info17080793}
 }
 ```
